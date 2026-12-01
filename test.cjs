@@ -4,65 +4,48 @@ const vm = require('node:vm');
 const fs = require('node:fs');
 const source = fs.readFileSync(`${__dirname}/enterprise-pr.uc.js`, 'utf8');
 const origin = 'https://git.example.test';
+// Minimal DOM doubles exercise the parser's selector contract, not Firefox DOM itself.
+const node = (textContent='', attrs={}, children={}) => ({textContent, getAttribute:k=>attrs[k]??null, querySelector:s=>children[s]??null});
+function dashboard({username='alice', prs=[], empty=false, next=null, embedded=null, login=false, links=[]}={}) {
+  const rows = prs.map(pr=>node('',{}, {'a[id^="issue_"]':node(pr.title,{href:pr.href}), '.opened-by a':node(pr.author||'alice')}));
+  return {querySelector(s){
+    if(s==='meta[name="user-login"]') return username===null?null:node('',{content:username});
+    if(s.includes('form[action')) return login?node():null;
+    if(s.includes('a[rel="next"]')) return next?node('',{href:next}):null;
+    return null;
+  }, querySelectorAll(s){
+    if(s==='div[id^="issue_"]')return rows;
+    if(s.startsWith('script['))return embedded?[node(JSON.stringify(embedded))]:[];
+    if(s.startsWith('.blankslate'))return empty?[node('No results matched your search.')]:[];
+    if(s==='.pagination a[href]')return links.map(href=>node('',{href}));
+    return [];
+  }};
+}
+const pr=n=>({href:`/a/b/pull/${n}`,title:`PR ${n}`});
 function fixture(handler) {
-  const requests = [];
-  class Provider { constructor(state) { this.state = state; } fetchItems() { return 'native'; } onActionButtonClick() {} }
-  const manager = {stateRestored:{promise:Promise.resolve()},registry:new Map([['github',Provider]])};
-  const window = {fetch: async (url, opts) => {const u = new URL(url); requests.push([u,opts]); return handler(u,opts);}};
-  vm.runInNewContext(source, {ChromeUtils:{importESModule: url => url.includes('Manager') ? {ZenLiveFoldersManager:manager} : {nsGithubLiveFolderProvider:Provider}}, Services:{wm:{getMostRecentWindow:()=>window},logins:{searchLoginsAsync:async()=>[{origin,httpRealm:'Zen GitHub Enterprise Live Folder PAT',username:'alice',password:'test-token'}]}}, document:{getElementById:()=>null}, URL,AbortSignal,console:{warn(){}}});
-  const state = {type:'pull-requests',enterpriseOrigin:origin,enterpriseUsername:'alice',options:{authorMe:true,assignedMe:true,reviewRequested:true,includeDrafts:false,repoExcludes:new Set(['x/y'])}};
-  return {Provider,state,requests};
+  const requests=[], opened=[], items=[], alerts=[], timers=[], created=[];
+  const docs = new Map(); let counter=0;
+  const response = doc=>{const key=String(++counter);docs.set(key,doc);return {status:200,text:key};};
+  class DOMParser {parseFromString(key){if(!docs.has(key))throw Error('Missing fixture');return docs.get(key);}}
+  class Provider {constructor(state){this.state=state;this.manager=manager;} fetchItems(){return 'native';} onActionButtonClick(){return 'native-action';} async fetch(url,opts){requests.push([new URL(url),opts]);return handler(new URL(url),opts,response);} async refresh(){return this.fetchItems();}}
+  const win={closed:false,gZenWorkspaces:{getWorkspaceFromId:()=>({containerTabId:7})},gBrowser:{addTrustedTab:(url,opts)=>{opened.push([url,opts]);return {isConnected:true,linkedBrowser:{currentURI:{spec:url}}};}},setInterval:(cb,ms)=>{timers.push([cb,ms]);return timers.length;},clearInterval(){},gZenFolders:{createFolder:()=>({id:'f'}),setFolderUserIcon(){}}};
+  const manager={stateRestored:{promise:Promise.resolve()},registry:new Map([['github',Provider]]),window:win,liveFolders:new Map(),getFolderForLiveFolder:()=>({documentGlobal:win,getAttribute:()=> 'space'}),adoptSyncedFolder:async(id,data)=>{created.push(data);manager.liveFolders.set(id,new Provider(data.state));},getFolder:id=>manager.liveFolders.get(id)};
+  const document={getElementById:id=>id==='menu_ToolsPopup'?{appendChild:el=>items.push(el)}:null,createXULElement:()=>({setAttribute(){},addEventListener(type,fn){this.handler=fn;}})};
+  const Services={wm:{getMostRecentWindow:()=>win},prompt:{prompt:(w,t,m,v)=>{v.value=origin;return true;},alert:(w,t,m)=>alerts.push(m)}};
+  vm.runInNewContext(source,{ChromeUtils:{importESModule:url=>url.includes('Manager')?{ZenLiveFoldersManager:manager}:{nsGithubLiveFolderProvider:Provider}},Services,document,DOMParser,URL,console:{warn(){}}});
+  const state={type:'pull-requests',enterpriseOrigin:origin,enterpriseUsername:'alice',options:{authorMe:true,assignedMe:true,reviewRequested:true,includeDrafts:false,repoExcludes:new Set(['x/y'])}};
+  return {Provider,state,requests,opened,items,alerts,timers,created,manager};
 }
-function pr(n) {return {html_url:`${origin}/a/b/pull/${n}`,title:`PR ${n}`,user:{login:'alice'},state:'open',pull_request:{},updated_at:`2026-01-${String(n).padStart(2,'0')}T00:00:00Z`};}
-const result = items => ({ok:true,json:async()=>({incomplete_results:false,total_count:items.length,items})});
-test('native provider remains unchanged', async()=> {const {Provider}=fixture(()=>{throw Error()}); assert.equal(await new Provider({type:'pull-requests'}).fetchItems(),'native');});
-test('OR filters, deduplication, sorted, origin restricted, no cookies or redirects',async()=>{const {Provider,state,requests}=fixture(u=>result(u.searchParams.get('q').includes('author:')?[pr(1),pr(2)]:[pr(2),pr(3)])); const folder=new Provider(state);const rows=await folder.fetchItems(); assert.equal(rows.length,3);assert.equal(rows[0].title,'PR 3');assert.equal(requests.length,3);for(const [u,o] of requests){assert.equal(u.origin,origin);assert.match(u.searchParams.get('q'),/draft:false -repo:x\/y/);assert.equal(o.credentials,'omit');assert.equal(o.redirect,'error');assert.equal(o.headers.Authorization,'Bearer test-token');}});
-test('error, incomplete search, foreign URL preserve existing result',async()=>{for(const handler of [()=>({ok:false,status:403}),()=>({ok:true,json:async()=>({incomplete_results:true,items:[],total_count:0})}),()=>result([{...pr(1),html_url:'https://evil.example/a/b/pull/1'}])]){const {Provider,state}=fixture(handler);assert.equal(await new Provider(state).fetchItems(),'zen-live-folder-failed-fetch');}});
-test('successful empty result removes closed PRs via native sync',async()=>{const {Provider,state}=fixture(()=>result([]));assert.equal((await new Provider(state).fetchItems()).length,0);});
-test('no filter returns native error',async()=>{const {Provider,state,requests}=fixture(()=>result([]));state.options={assignedMe:false};assert.equal(await new Provider(state).fetchItems(),'zen-live-folder-github-no-filter');assert.equal(requests.length,0);});
-test('pagination',async()=>{const {Provider,state,requests}=fixture(u=>({ok:true,json:async()=>({incomplete_results:false,total_count:101,items:u.searchParams.get('page')==='1'?Array.from({length:100},(_,i)=>pr(i+1)):[pr(101)]})}));state.options={authorMe:true,assignedMe:false};assert.equal((await new Provider(state).fetchItems()).length,101);assert.equal(requests.length,2);});
-
-function oauthFixture(replies, {verification = `${origin}/login/device`, method = 'oauth', approved = true} = {}) {
-  const requests = [], opened = [], delays = [], items = [], alerts = [], folders = [];
-  const answers = [origin, method, ...(method === 'oauth' ? ['client-id'] : ['test-pat'])];
-  class Provider { fetchItems() {} onActionButtonClick() {} }
-  const manager = {stateRestored:{promise:Promise.resolve()},registry:new Map([['github',Provider]]),
-    adoptSyncedFolder:async(id,data)=>folders.push(data), getFolder:()=>true};
-  const win = {closed:false, openTrustedLinkIn:(url)=>opened.push(url), setTimeout:(cb,ms)=>{delays.push(ms);cb();},
-    gZenFolders:{createFolder:()=>({id:'test'}),setFolderUserIcon(){}}, fetch:async(url,opts)=>{
-      const u = new URL(url); requests.push([u,opts]);
-      let body;
-      if(u.pathname === '/login/device/code') body = {device_code:'device-secret',user_code:'TEST-CODE',verification_uri:verification,expires_in:900,interval:5};
-      else if(u.pathname === '/login/oauth/access_token') body = replies.shift();
-      else if(u.pathname === '/api/v3/user') body = {login:'alice'};
-      else throw Error('Unexpected request');
-      return {ok:true,json:async()=>body};
-    }};
-  const confirm = [true, approved, false];
-  const prompt = {prompt:(w,t,m,v)=>{v.value=answers.shift();return true;},promptPassword:(w,t,m,v)=>{v.value=answers.shift();return true;},confirm:()=>confirm.shift(),alert:(w,t,m)=>alerts.push(m)};
-  const document = {getElementById:id=>id==='menu_ToolsPopup'?{appendChild:item=>items.push(item)}:null,
-    createXULElement:()=>({setAttribute(){},addEventListener:(type,fn)=>{items.handler ||= fn;}})};
-  // PAT uses just the save-token confirmation; decline to keep the test session-only.
-  if(method==='pat') confirm.splice(0,confirm.length,false);
-  vm.runInNewContext(source,{ChromeUtils:{importESModule:url=>url.includes('Manager')?{ZenLiveFoldersManager:manager}:{nsGithubLiveFolderProvider:Provider}},Services:{wm:{getMostRecentWindow:()=>win},prompt},document,URL,URLSearchParams,AbortSignal,console:{warn(){}}});
-  return {run:()=>items.handler(),requests,opened,delays,alerts,folders};
-}
-test('OAuth device flow polls at the correct interval and uses returned token for API',async()=>{
-  const f=oauthFixture([{error:'authorization_pending'},{error:'slow_down',interval:11},{access_token:'oauth-test-token',token_type:'bearer'}]);
-  await f.run(); assert.equal(f.alerts.length,0); assert.equal(f.folders.length,1);
-  assert.deepEqual(f.delays,[5000,5000,11000]); assert.deepEqual(f.opened,[`${origin}/login/device`]);
-  assert.equal(f.requests.at(-1)[1].headers.Authorization,'Bearer oauth-test-token');
-  for(const [u,o] of f.requests){assert.equal(u.origin,origin);assert.equal(o.credentials,'omit');assert.equal(o.redirect,'error');}
-  for(const [u,o] of f.requests.slice(0,-1)){assert.equal(o.method,'POST');assert.equal(o.body.includes('client_secret'),false);assert.equal(u.search,'');}
-  assert.equal(f.folders[0].state.enterpriseUsername,'alice');
-});
-test('OAuth rejects verification URLs on another server',async()=>{
-  const f=oauthFixture([],{verification:'https://other.example/login/device'});await f.run();
-  assert.equal(f.opened.length,0);assert.equal(f.folders.length,0);assert.equal(f.requests.length,1);assert.equal(f.alerts.length,1);
-});
-test('OAuth denial creates no folder',async()=>{
-  const f=oauthFixture([{error:'access_denied'}]);await f.run();assert.equal(f.folders.length,0);assert.equal(f.alerts.length,0);assert.equal(f.requests.length,2);
-});
-test('PAT authentication remains supported with the original folder schema',async()=>{
-  const f=oauthFixture([],{method:'pat'});await f.run();assert.equal(f.alerts.length,0);assert.equal(f.folders.length,1);assert.equal(f.requests.length,1);assert.equal(f.requests[0][1].headers.Authorization,'Bearer test-pat');assert.equal(f.folders[0].state.enterpriseOrigin,origin);
-});
+const ERR='zen-live-folder-failed-fetch', AUTH='zen-live-folder-github-no-auth';
+test('native provider unchanged',async()=>{const f=fixture(()=>{throw Error()});assert.equal(await new f.Provider({type:'pull-requests'}).fetchItems(),'native');});
+test('session filters and deduplication preserve previous IDs; no credential headers',async()=>{const f=fixture((u,o,res)=>res(dashboard({prs:u.searchParams.get('q').includes('author:')?[pr(1),pr(2)]:[pr(2),pr(3)]})));const rows=await new f.Provider(f.state).fetchItems();assert.equal(rows.length,3);assert.equal(rows[0].id,`${origin}/a/b#1`);assert.equal(f.requests.length,3);for(const [u,o] of f.requests){assert.equal(u.origin,origin);assert.equal(u.pathname,'/pulls');assert.match(u.searchParams.get('q'),/draft:false -repo:x\/y/);assert.equal(o.headers.Authorization,undefined);assert.equal(o.headers.Accept,'text/html');}assert.match(f.requests[2][0].searchParams.get('q'),/review-requested:@me/);});
+test('known authenticated empty dashboard returns empty list',async()=>{const f=fixture((u,o,res)=>res(dashboard({empty:true})));assert.equal((await new f.Provider(f.state).fetchItems()).length,0);});
+test('unknown markup, network errors, foreign URLs fail closed',async()=>{for(const handler of [(u,o,res)=>res(dashboard()),()=>({status:503}), (u,o,res)=>res(dashboard({prs:[{...pr(1),href:'https://evil.example/a/b/pull/1'}]}))]){const f=fixture(handler);assert.equal(await new f.Provider(f.state).fetchItems(),ERR);}});
+test('logged out and different accounts preserve tabs and return auth error',async()=>{for(const handler of [(u,o,res)=>res(dashboard({username:null,login:true})),(u,o,res)=>res(dashboard({username:'bob',prs:[pr(1)]})),()=>({status:404})]){const f=fixture(handler);assert.equal(await new f.Provider(f.state).fetchItems(),AUTH);}});
+test('no filter makes no requests',async()=>{const f=fixture(()=>{throw Error()});f.state.options={assignedMe:false};assert.equal(await new f.Provider(f.state).fetchItems(),'zen-live-folder-github-no-filter');assert.equal(f.requests.length,0);});
+test('same origin pagination',async()=>{const f=fixture((u,o,res)=>{if(u.searchParams.has('page'))return res(dashboard({prs:[pr(2)]}));u.searchParams.set('page','2');return res(dashboard({prs:[pr(1)],next:u.href}));});f.state.options={authorMe:true,assignedMe:false};assert.equal((await new f.Provider(f.state).fetchItems()).length,2);assert.equal(f.requests.length,2);});
+test('reject cross-origin and changed-query pagination',async()=>{for(const next of ['https://evil.example/pulls?page=2',`${origin}/pulls?q=wrong&page=2`]){const f=fixture((u,o,res)=>res(dashboard({prs:[pr(1)],next})));assert.equal(await new f.Provider(f.state).fetchItems(),ERR);assert.equal(f.requests.length,1);}});
+test('embedded dashboard only accepts explicitly complete results',async()=>{const payload={payload:{pullsDashboardSurfaceContentRoute:{totalCount:1,results:[{permalink:'/a/b/pull/1',repoNameWithOwner:'a/b',number:1,title:'PR 1',author:{displayLogin:'alice'}}]}}};const f=fixture((u,o,res)=>res(dashboard({embedded:payload})));assert.equal((await new f.Provider(f.state).fetchItems()).length,1);payload.payload.pullsDashboardSurfaceContentRoute.totalCount=2;assert.equal(await new f.Provider(f.state).fetchItems(),ERR);});
+test('new folder opens server in the correct workspace container, without token prompt',async()=>{const f=fixture((u,o,res)=>res(dashboard({prs:[pr(1)]})));await f.items[0].handler();assert.equal(f.alerts.length,0);assert.equal(f.created.length,1);assert.equal(f.created[0].state.enterpriseAuth,'session');assert.equal(f.created[0].state.enterpriseUsername,undefined);assert.equal(f.opened[0][0],`${origin}/pulls`);assert.equal(f.opened[0][1].userContextId,7);assert.equal(f.timers[0][1],5000);await f.timers[0][0]();assert.equal(f.manager.getFolder('f').state.enterpriseUsername,'alice');});
+test('auth action opens configured server, not github.com',()=>{const f=fixture(()=>{});new f.Provider(f.state).onActionButtonClick(AUTH);assert.equal(f.opened[0][0],`${origin}/pulls`);});
+test('existing folder reconnect opens login without creating duplicate',async()=>{const f=fixture(()=>{});f.manager.liveFolders.set('existing',new f.Provider(f.state));await f.items[1].handler();assert.equal(f.created.length,0);assert.equal(f.opened.length,1);});

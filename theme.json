@@ -1,9 +1,9 @@
 {
   "id": "zen-github-enterprise",
   "name": "Self-Hosted GitHub Live Folder",
-  "description": "Native Zen pull request Live Folders for GitHub Enterprise Server, with OAuth Device Flow or PAT authentication.",
+  "description": "Native Zen pull request Live Folders for self-hosted GitHub, using your existing browser session. No PAT or OAuth app required.",
   "author": "Community mod",
-  "version": "0.2.0",
+  "version": "0.3.0",
   "fork": [
     "zen"
   ],

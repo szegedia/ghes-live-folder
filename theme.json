@@ -1,0 +1,25 @@
+{
+  "id": "zen-github-enterprise",
+  "name": "GitHub Enterprise Live Folders",
+  "description": "Native Zen Live Folders for pull requests on GitHub Enterprise Server.",
+  "author": "Community mod",
+  "version": "0.1.2",
+  "fork": [
+    "zen"
+  ],
+  "tags": [
+    "Developer",
+    "Productivity"
+  ],
+  "scripts": {
+    "enterprise-pr.uc.js": {
+      "include": [
+        "chrome://browser/content/browser.xhtml"
+      ]
+    }
+  },
+  "readme": "README.md",
+  "createdAt": "2026-12-01",
+  "updatedAt": "2026-12-01T14:33:00Z",
+  "supportsUnload": false
+}

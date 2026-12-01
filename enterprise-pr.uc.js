@@ -1,5 +1,5 @@
 // ==UserScript==
-// @name Zen GitHub Enterprise Live Folders
+// @name Self-Hosted GitHub Live Folder for Zen
 // @include main
 // ==/UserScript==
 (() => {
@@ -27,6 +27,45 @@
     });
     if (!response.ok) throw new Error(`GitHub API HTTP ${response.status}`);
     return response.json();
+  }
+  async function oauthPost(origin, path, fields) {
+    const response = await activeWindow().fetch(new URL(path, origin).href, {
+      method: 'POST', credentials: 'omit', redirect: 'error', cache: 'no-store',
+      headers: {Accept: 'application/json', 'Content-Type': 'application/x-www-form-urlencoded'},
+      body: new URLSearchParams(fields).toString(), signal: AbortSignal.timeout(30000),
+    });
+    if (!response.ok) throw new Error('OAuth HTTP error');
+    return response.json();
+  }
+  async function deviceToken(win, origin, clientId, scope) {
+    const title = 'Self-Hosted GitHub Live Folder';
+    if (!/^[a-zA-Z0-9_-]{1,128}$/.test(clientId)) throw new Error('Invalid client ID');
+    const device = await oauthPost(origin, '/login/device/code', {client_id: clientId, scope});
+    if (device.error || typeof device.device_code !== 'string' || !device.device_code ||
+        !/^[A-Z0-9-]{4,32}$/i.test(device.user_code || '') ||
+        !Number.isFinite(device.expires_in) || device.expires_in <= 0 ||
+        !Number.isFinite(device.interval) || device.interval <= 0) throw new Error('Device flow unavailable');
+    const verification = new URL(device.verification_uri);
+    if (verification.origin !== origin || verification.pathname !== '/login/device' ||
+        verification.username || verification.password || verification.search || verification.hash) throw new Error('Unexpected verification URL');
+    const deadline = Date.now() + Math.min(device.expires_in, 900) * 1000;
+    if (!Services.prompt.confirm(win, title, `Enter this code on your GitHub server: ${device.user_code}\n\nContinue to ${verification.href}?`)) return null;
+    win.openTrustedLinkIn(verification.href, 'tab');
+    let interval = Math.max(5, device.interval);
+    while (!win.closed && Date.now() + interval * 1000 < deadline) {
+      await new Promise(resolve => win.setTimeout(resolve, interval * 1000));
+      if (win.closed || Date.now() >= deadline) break;
+      const data = await oauthPost(origin, '/login/oauth/access_token', {
+        client_id: clientId, device_code: device.device_code,
+        grant_type: 'urn:ietf:params:oauth:grant-type:device_code',
+      });
+      if (typeof data.access_token === 'string' && data.access_token && !data.error && /^bearer$/i.test(data.token_type || '')) return data.access_token;
+      if (data.error === 'authorization_pending') continue;
+      if (data.error === 'slow_down') { interval = Math.max(interval + 5, Number(data.interval) || 0); continue; }
+      if (data.error === 'access_denied') return null;
+      throw new Error('Device authorization failed or expired');
+    }
+    throw new Error('Device authorization expired');
   }
   function patch(Class) {
     const p = Class.prototype;
@@ -102,6 +141,7 @@
     if (!actual) throw new Error('Zen GitHub provider not available');
     return patch(actual);
   });
+  ready.catch(() => console.warn('[Zen GHE] Provider initialization failed'));
   function ask(win, title, message, initial = '', secret = false) {
     const value = {value: initial};
     const ok = secret ? Services.prompt.promptPassword(win, title, message, value, null, {}) : Services.prompt.prompt(win, title, message, value, null, {});
@@ -109,12 +149,25 @@
   }
   async function connect(create) {
     const win = activeWindow();
-    const title = 'GitHub Enterprise Live Folder';
+    const title = 'Self-Hosted GitHub Live Folder';
     const {sessions} = await ready;
     const input = ask(win, title, 'GitHub Enterprise Server HTTPS URL', 'https://github.example.com');
     if (!input) return;
     const origin = originOf(input);
-    const token = ask(win, title, 'Personal access token (read access to the relevant repositories)', '', true);
+    const method = ask(win, title, 'Authentication method: oauth or pat', 'oauth');
+    if (!method) return;
+    let token;
+    if (method.toLowerCase() === 'oauth') {
+      const clientId = ask(win, title, 'Client ID of an OAuth App registered on this server with Device Flow enabled');
+      if (!clientId) return;
+      const privateRepos = Services.prompt.confirm(win, title, 'Request private repository access (repo scope, which also grants write access)? Cancel requests only public repository access.');
+      token = await deviceToken(win, origin, clientId, privateRepos ? 'repo' : 'public_repo');
+    } else if (method.toLowerCase() === 'pat') {
+      token = ask(win, title, 'Personal access token (access to the relevant repositories)', '', true);
+    } else {
+      Services.prompt.alert(win, title, 'Choose oauth or pat.');
+      return;
+    }
     if (!token) return;
     const user = await api(origin, token, 'user');
     if (!/^[\w-]+$/.test(user.login || '')) throw new Error('Could not determine GitHub username');
@@ -140,7 +193,7 @@
   }
   const menu = document.getElementById('menu_ToolsPopup');
   if (!menu) { console.warn('[Zen GHE] Tools menu not found'); return; }
-  for (const [id,label,create] of [['zen-ghe-create','New GitHub Enterprise PR Folder…',true],['zen-ghe-connect','Reconnect GitHub Enterprise…',false]]) {
+  for (const [id,label,create] of [['zen-ghe-create','New Self-Hosted GitHub PR Folder…',true],['zen-ghe-connect','Reconnect Self-Hosted GitHub…',false]]) {
     if (document.getElementById(id)) continue;
     const item = document.createXULElement('menuitem');
     item.id = id;
@@ -148,7 +201,7 @@
     item.addEventListener('command', () => connect(create).catch(error => {
       // Do not display or log arbitrary server responses or tokens.
       console.warn('[Zen GHE] Setup failed');
-      Services.prompt.alert(activeWindow(), 'GitHub Enterprise Live Folder', 'Setup failed. Check HTTPS URL, token, VPN, and Zen compatibility.');
+      Services.prompt.alert(activeWindow(), 'GitHub Enterprise Live Folder', 'Setup failed. Check HTTPS URL, OAuth App/Device Flow or PAT, VPN, server permissions, and Zen compatibility.');
     }));
     menu.appendChild(item);
   }

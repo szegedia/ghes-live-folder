@@ -1,13 +1,14 @@
 {
   "id": "zen-github-enterprise",
-  "name": "GitHub Enterprise Live Folders",
-  "description": "Native Zen Live Folders for pull requests on GitHub Enterprise Server.",
+  "name": "Self-Hosted GitHub Live Folder",
+  "description": "Native Zen pull request Live Folders for GitHub Enterprise Server, with OAuth Device Flow or PAT authentication.",
   "author": "Community mod",
-  "version": "0.1.2",
+  "version": "0.2.0",
   "fork": [
     "zen"
   ],
   "tags": [
+    "Scripts",
     "Developer",
     "Productivity"
   ],
@@ -20,6 +21,6 @@
   },
   "readme": "README.md",
   "createdAt": "2026-12-01",
-  "updatedAt": "2026-12-01T14:33:00Z",
+  "updatedAt": "2026-12-01",
   "supportsUnload": false
 }
